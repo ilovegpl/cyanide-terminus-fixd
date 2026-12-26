@@ -7,6 +7,7 @@ The Terminus backend in Cyanide is gated by exact machine/build rows in
 | --- | --- | --- | --- |
 | iPhone 11 / 11 Pro / SE (2nd gen) | 27.2.1 | `24B156` | iPhone 11 Pro: Terminus KRW, kernel-header read, bulk session, and fast SpringBoard lookup validated. RemoteCall init is being ported to the Terminus H12 max/exact carriers; the latest build is awaiting a clean on-device run. `iPhone12,1` / `iPhone12,8` use the same A13 offsets and have allproc anchors, but have not been run in Cyanide. |
 | iPhone 17 Pro Max (`iPhone18,2`) | 27.0.1 | `24A446` | Candidate, not yet runtime-validated in Cyanide |
+| iPhone 15 Pro Max (`iPhone16,2`) | 27.0.1 | `24A446` | Exact KRW profile and Duo RemoteCall target are integrated in Cyanide source. Mikasa-san's Terminus fork reports exact-device KRW and RemoteCall-overlay validation; Cyanide's own end-to-end run and tweak application are not yet recorded. |
 
 ## Build
 
@@ -89,6 +90,14 @@ Use **SBCustomizer** (Settings → Home Screen → SBCustomizer):
 The first arm is now fast (the SpringBoard tail lookup is a few reads), but the
 H12 carrier writes still need the clean run above. If Cyanide goes to the
 background, the arm is refused by design.
+
+## iPhone 15 Pro Max (27.0.1, `24A446`) — integrated; validation pending
+
+The exact target is `iPhone16,2-24A446`. Cyanide's target gate, Terminus kernel profile, allproc anchor, and Duo RemoteCall target are present in source. The profile uses the A17 Pro/H16 ANE configuration and the older 39-bit kernel virtual-address layout; do not substitute the iPhone 17 Pro Max (`iPhone18,2`) profile or infer support for another build.
+
+The transport now has an **experimental, exact-pair-gated ANE client-rotation candidate**: it starts a fresh `_ANEClient` after 72 model-load requests, retries transient refusals with fresh `_ANEModel` objects and 350/900/1700 ms backoffs, and retains each old client in its model's deferred-unload ticket. This keeps Cyanide's structured load errors and geometry checks intact. Unlike Lara-F2, this uses `_ANEClient`'s initializer rather than calling `_ANEDaemonConnection` directly; it is not yet proven that the initializer creates a new underlying `aned` connection on this device/build. Treat it as a source-level port candidate, not a verified crash fix, until the rotation markers, repeated proc walk, KRW proof, cleanup, and RemoteCall test pass on-device.
+
+The [Mikasa-san Terminus profile](https://github.com/Mikasa-san/Terminus/blob/main/device_profiles/iphone16,2-24a446.json) marks the exact pair runtime-validated and records kernel read/write and a Duo RemoteCall overlay result. That is evidence for that Terminus fork, **not** a Cyanide validation result. Cyanide still needs a clean on-device run that confirms its own KRW proof, its Duo RemoteCall self-test, cleanup, and one low-impact SpringBoard tweak. Until those checks pass, treat this as an experimental port, not a confirmed Cyanide release target.
 
 ## iPhone 17 Pro Max (27.0.1, `24A446`) — candidate
 

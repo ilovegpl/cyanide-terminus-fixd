@@ -5,6 +5,7 @@
 #import <fcntl.h>
 #import <mach/mach_time.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #import <stdio.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
@@ -13,6 +14,12 @@ static NSString *const KRWTransportErrorDomain = @"com.0xjohnny.krw.transport";
 static const NSUInteger KRWLoadRetryLimit = 5;
 static const NSUInteger KRWPendingUnloadHighWater = 4;
 static const useconds_t KRWLoadRetryDelayUS = 400 * 1000;
+static const NSUInteger KRWRotatingClientLoadLimit = 72;
+static const NSUInteger KRWRotatingClientRetryLimit = 4;
+static const useconds_t KRWRotatingClientPaceUS = 100 * 1000;
+static const useconds_t KRWRotatingClientBackoffUS[4] = {
+    0, 350 * 1000, 900 * 1000, 1700 * 1000
+};
 static const int64_t KRWUnloadDelayNS = 1500 * NSEC_PER_MSEC;
 static const NSTimeInterval KRWLoadAdmissionTimeout = 30.0;
 static const NSTimeInterval KRWCloneLoadTimeout = 60.0;
@@ -120,6 +127,13 @@ static BOOL KRWNeedsH12CloneTransport(void) {
           [build isEqualToString:@"24B156"]));
 }
 
+static BOOL KRWNeedsRotatingANEClient(void) {
+    // Lara-F2 v1.0.11 reported the per-connection model-load refusal on this
+    // build. Keep this unvalidated Cyanide port isolated to the exact target.
+    return [KRWSysctlString("hw.machine") isEqualToString:@"iPhone16,2"] &&
+        [KRWSysctlString("kern.osversion") isEqualToString:@"24A446"];
+}
+
 static BOOL KRWNeedsLegacyMPSDialectVersion(void) {
     // 24A446's ANE compiler ships the MPS dialect at 1.3.13; the pinned
     // envelope was emitted against 1.3.14 and is rejected as too new.
@@ -215,6 +229,7 @@ static void KRWAppendLoadJournal(NSString *line) {
 
 @interface KRWModelUnloadTicket : NSObject
 @property(nonatomic, strong) id model;
+@property(nonatomic, strong) id client;
 @property(nonatomic, strong) NSDictionary *options;
 @property(nonatomic, strong) NSData *data;
 @property(nonatomic, strong) NSURL *url;
@@ -431,6 +446,8 @@ static BOOL KRWDirectLoadClonedModel(
 @interface KRWTransport () {
     void *_framework;
     id _client;
+    Class _clientClass;
+    SEL _clientInitSelector;
     Class _modelClass;
     SEL _modelSelector;
     SEL _loadSelector;
@@ -449,6 +466,9 @@ static BOOL KRWDirectLoadClonedModel(
     unsigned int _qos;
     NSUInteger _sequence;
     BOOL _useH12CloneTransport;
+    BOOL _useRotatingANEClient;
+    NSUInteger _modelLoadsOnClient;
+    NSUInteger _clientRotations;
     BOOL _stopReadRetriesAfterObservedStore;
     BOOL _started;
 }
@@ -523,6 +543,47 @@ static BOOL KRWDirectLoadClonedModel(
     }
 }
 
+- (id)newRotatingANEClient {
+    if (!_clientClass || !_clientInitSelector) return nil;
+    @try {
+        id allocated = ((id (*)(id, SEL))objc_msgSend)(
+            (id)_clientClass, NSSelectorFromString(@"alloc"));
+        if (!allocated) return nil;
+        // Preserve Cyanide's structured NSError/model-result API rather than
+        // switching to Lara-F2's differently shaped direct XPC callback.
+        return ((id (*)(id, SEL, BOOL))objc_msgSend)(
+            allocated, _clientInitSelector, YES);
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+- (BOOL)rotateANEClientForReason:(NSString *)reason error:(NSError **)error {
+    if (!_useRotatingANEClient) return YES;
+    id oldClient = _client;
+    NSUInteger loadsBefore = _modelLoadsOnClient;
+    id newClient = [self newRotatingANEClient];
+    if (!newClient || newClient == oldClient ||
+        ![newClient respondsToSelector:_loadSelector] ||
+        ![newClient respondsToSelector:_unloadSelector]) {
+        if (error) *error = KRWTransportError(29,
+            @"failed to create a fresh ANE client for connection rotation");
+        KRWAppendLoadJournal([NSString stringWithFormat:
+            @"ROTATE state=failed reason=%@", reason ?: @"unspecified"]);
+        return NO;
+    }
+    _client = newClient;
+    _modelLoadsOnClient = 0;
+    ++_clientRotations;
+    KRWRemoveHeldObject(_heldObjects, oldClient);
+    KRWAppendLoadJournal([NSString stringWithFormat:
+        @"ROTATE state=done reason=%@ rotation=%lu loads_before=%lu",
+        reason ?: @"unspecified", (unsigned long)_clientRotations,
+        (unsigned long)loadsBefore]);
+    usleep(KRWRotatingClientPaceUS);
+    return YES;
+}
+
 - (BOOL)startWithError:(NSError **)error {
     @synchronized (self) {
         if (_started) return YES;
@@ -558,6 +619,7 @@ static BOOL KRWDirectLoadClonedModel(
 
         _qos = ((unsigned int (*)(id, SEL))objc_msgSend)((id)qosClass,
                                                          qosSelector);
+        _clientClass = clientClass;
         _client = ((id (*)(id, SEL))objc_msgSend)((id)clientClass,
                                                   sharedSelector);
         if (!_client || _qos != 0x15U ||
@@ -566,6 +628,17 @@ static BOOL KRWDirectLoadClonedModel(
             if (error) *error = KRWTransportError(3,
                 [NSString stringWithFormat:@"ANE client/qos mismatch (%u)", _qos]);
             return NO;
+        }
+
+        _useRotatingANEClient = KRWNeedsRotatingANEClient();
+        if (_useRotatingANEClient) {
+            _clientInitSelector = NSSelectorFromString(
+                @"initWithRestrictedAccessAllowed:");
+            if (!class_getInstanceMethod(clientClass, _clientInitSelector)) {
+                if (error) *error = KRWTransportError(29,
+                    @"ANE client rotation initializer is unavailable on this build");
+                return NO;
+            }
         }
 
         _useH12CloneTransport = KRWNeedsH12CloneTransport();
@@ -611,9 +684,14 @@ static BOOL KRWDirectLoadClonedModel(
         _unloadFailureCount = 0;
         _lastUnloadFailure = nil;
         KRWResetLoadJournal();
+        if (_useRotatingANEClient) {
+            KRWAppendLoadJournal(
+                @"ROTATE_CONFIG target=iPhone16,2-24A446 threshold=72");
+        }
         KRWAppendLoadJournal([NSString stringWithFormat:
             @"TRANSPORT_START qos=%u mode=%@", _qos,
-            _useH12CloneTransport ? @"h12-compiler-clone" : @"direct"]);
+            _useH12CloneTransport ? @"h12-compiler-clone" :
+                (_useRotatingANEClient ? @"client-rotation-candidate" : @"direct")]);
         _started = YES;
         return YES;
     }
@@ -637,7 +715,8 @@ static BOOL KRWDirectLoadClonedModel(
             @synchronized (self) {
                 unloaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
                                       NSError **))objc_msgSend)(
-                    _client, _unloadSelector, ticket.model, ticket.options,
+                    ticket.client ?: _client, _unloadSelector,
+                    ticket.model, ticket.options,
                     _qos, &unloadError);
                 handleAfter = ((uint64_t (*)(id, SEL))objc_msgSend)(
                     ticket.model, _handleSelector);
@@ -650,9 +729,14 @@ static BOOL KRWDirectLoadClonedModel(
                     KRWRemoveHeldObject(_heldObjects, ticket.model);
                     KRWRemoveHeldObject(_heldObjects, ticket.options);
                     KRWRemoveHeldObject(_heldObjects, ticket.data);
+                    KRWRemoveHeldObject(_heldObjects, ticket.client);
                     [[NSFileManager defaultManager] removeItemAtURL:ticket.url
                                                               error:nil];
                 } else {
+                    if (ticket.client &&
+                        [_heldObjects indexOfObjectIdenticalTo:ticket.client] == NSNotFound) {
+                        [_heldObjects addObject:ticket.client];
+                    }
                     failure = [NSString stringWithFormat:
                         @"unload seq=%lu tag=%@ left handle %llu (%@)",
                         (unsigned long)ticket.sequence, ticket.tag, handleAfter,
@@ -687,6 +771,7 @@ static BOOL KRWDirectLoadClonedModel(
                                           tag:(NSString *)tag {
     KRWModelUnloadTicket *ticket = [KRWModelUnloadTicket new];
     ticket.model = model;
+    ticket.client = _client;
     ticket.options = options;
     ticket.data = data;
     ticket.url = url;
@@ -1068,6 +1153,147 @@ static BOOL KRWDirectLoadClonedModel(
     return result;
 }
 
+- (KRWModelLoadResult *)loadRotatingClientModelData:(NSData *)data
+                                                tag:(NSString *)tag
+                                          filename:(NSString *)filename
+                                                url:(NSURL *)url
+                                            options:(NSDictionary *)options
+                                           sequence:(NSUInteger)sequence
+                                              error:(NSError **)error {
+    if (_modelLoadsOnClient >= KRWRotatingClientLoadLimit &&
+        ![self rotateANEClientForReason:@"load-budget" error:error]) {
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+        return nil;
+    }
+
+    uint64_t loadStarted = mach_continuous_time();
+    NSUInteger attempts = 0;
+    BOOL loaded = NO;
+    NSException *caught = nil;
+    NSError *loadError = nil;
+    id model = nil;
+    id loadClient = nil;
+    for (NSUInteger attempt = 1;
+         attempt <= KRWRotatingClientRetryLimit; ++attempt) {
+        attempts = attempt;
+        if (attempt > 1) {
+            useconds_t delay = KRWRotatingClientBackoffUS[attempt - 1];
+            KRWAppendLoadJournal([NSString stringWithFormat:
+                @"ROTATE_RETRY seq=%lu completed_attempt=%lu next_attempt=%lu delay_ms=%u tag=%@",
+                (unsigned long)sequence, (unsigned long)(attempt - 1),
+                (unsigned long)attempt, (unsigned int)(delay / 1000), tag]);
+            usleep(delay);
+            if (![self rotateANEClientForReason:@"load-retry" error:error]) {
+                [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+                return nil;
+            }
+        }
+
+        NSString *key = [NSString stringWithFormat:@"krw-%@-%lu",
+            NSUUID.UUID.UUIDString, (unsigned long)attempt];
+        model = ((id (*)(id, SEL, id, id))objc_msgSend)(
+            (id)_modelClass, _modelSelector, url, key);
+        if (!model || ![model respondsToSelector:_handleSelector]) {
+            if (error) *error = KRWTransportError(
+                5, @"_ANEModel creation failed during client rotation");
+            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            return nil;
+        }
+        uint64_t preHandle = ((uint64_t (*)(id, SEL))objc_msgSend)(
+            model, _handleSelector);
+        if (preHandle != 0) {
+            if (error) *error = KRWTransportError(
+                6, @"new rotating-client model has a nonzero handle");
+            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            return nil;
+        }
+
+        loaded = NO;
+        caught = nil;
+        loadError = nil;
+        loadClient = _client;
+        KRWAppendLoadJournal([NSString stringWithFormat:
+            @"ROTATE_BEGIN seq=%lu attempt=%lu/%lu tag=%@ file=%@ client_load=%lu",
+            (unsigned long)sequence, (unsigned long)attempt,
+            (unsigned long)KRWRotatingClientRetryLimit, tag, filename,
+            (unsigned long)(_modelLoadsOnClient + 1)]);
+        ++_modelLoadsOnClient;
+        @try {
+            loaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
+                                NSError **))objc_msgSend)(
+                loadClient, _loadSelector, model, options, _qos, &loadError);
+        } @catch (NSException *exception) {
+            caught = exception;
+        }
+
+        uint64_t handle = caught ? 0 :
+            ((uint64_t (*)(id, SEL))objc_msgSend)(model, _handleSelector);
+        KRWAppendLoadJournal([NSString stringWithFormat:
+            @"ROTATE_RETURN seq=%lu attempt=%lu tag=%@ loaded=%d exception=%d handle=%llu error=%@",
+            (unsigned long)sequence, (unsigned long)attempt, tag, loaded,
+            caught != nil, handle,
+            caught ? caught.description : KRWErrorChain(loadError)]);
+
+        BOOL expectedStoreReject =
+            (_stopReadRetriesAfterObservedStore &&
+             [tag hasPrefix:@"read-"] &&
+             KRWIsReadPostStoreReject(loadError)) ||
+            ([loadError.domain isEqualToString:
+                @"com.apple.appleneuralengine"] &&
+             (loadError.code == 53 || loadError.code == 59));
+        if (handle != 0 || expectedStoreReject || caught ||
+            (attempt == KRWRotatingClientRetryLimit) ||
+            (!KRWIsTransientResourceError(loadError) &&
+             !(loadError == nil && !loaded))) {
+            break;
+        }
+    }
+
+    uint64_t loadEnded = mach_continuous_time();
+    static mach_timebase_info_data_t timebase;
+    static dispatch_once_t timebaseOnce;
+    dispatch_once(&timebaseOnce, ^{ mach_timebase_info(&timebase); });
+
+    KRWModelLoadResult *result = [KRWModelLoadResult new];
+    result.tag = tag;
+    result.modelFilename = filename;
+    result.loaded = loaded;
+    result.exceptionRaised = caught != nil;
+    result.loadError = loadError;
+    result.errorChain = caught ? caught.description : KRWErrorChain(loadError);
+    result.loadDurationNS = (loadEnded - loadStarted) *
+        timebase.numer / timebase.denom;
+    if (!caught && model) {
+        result.programHandle = ((uint64_t (*)(id, SEL))objc_msgSend)(
+            model, _handleSelector);
+        if ([model respondsToSelector:_inputsSelector]) {
+            result.numInputs = ((uint32_t (*)(id, SEL))objc_msgSend)(
+                model, _inputsSelector);
+        }
+        if ([model respondsToSelector:_outputsSelector]) {
+            result.numOutputs = ((uint32_t (*)(id, SEL))objc_msgSend)(
+                model, _outputsSelector);
+        }
+    }
+    KRWAppendLoadJournal([NSString stringWithFormat:
+        @"ROTATE_END seq=%lu attempts=%lu tag=%@ loaded=%d handle=%llu inputs=%u outputs=%u error=%@",
+        (unsigned long)sequence, (unsigned long)attempts, tag, loaded,
+        result.programHandle, result.numInputs, result.numOutputs,
+        result.errorChain]);
+
+    if (result.programHandle != 0) {
+        [_heldObjects addObjectsFromArray:@[url, model, options, data]];
+        result.unloadTicket = [self scheduleUnloadModel:model options:options
+            data:data url:url sequence:sequence tag:tag];
+        // Rotation cannot occur while this method holds the transport lock;
+        // record the exact client used for this model in its unload ticket.
+        result.unloadTicket.client = loadClient;
+    } else {
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    }
+    return result;
+}
+
 - (KRWModelLoadResult *)loadModelData:(NSData *)data
                                   tag:(NSString *)tag
                                 error:(NSError **)error {
@@ -1128,6 +1354,16 @@ static BOOL KRWDirectLoadClonedModel(
                 return nil;
             }
 
+            NSDictionary *options = @{
+                @"kANEFModelType": @"kANEFModelPreCompiled",
+                @"kANEFPerformanceStatsMask": @2,
+            };
+            if (_useRotatingANEClient) {
+                return [self loadRotatingClientModelData:data tag:tag
+                    filename:filename url:url options:options
+                    sequence:_sequence error:error];
+            }
+
             NSString *key = [NSString stringWithFormat:@"krw-%@", uuid];
             id model = ((id (*)(id, SEL, id, id))objc_msgSend)(
                 (id)_modelClass, _modelSelector, url, key);
@@ -1143,11 +1379,6 @@ static BOOL KRWDirectLoadClonedModel(
                     6, @"new model has a nonzero handle");
                 return nil;
             }
-
-            NSDictionary *options = @{
-                @"kANEFModelType": @"kANEFModelPreCompiled",
-                @"kANEFPerformanceStatsMask": @2,
-            };
 
             // Retain every object through the private call and the delayed
             // unload. A completed malformed model is unloaded only after its

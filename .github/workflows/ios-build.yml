@@ -1,0 +1,36 @@
+name: Build unsigned Cyanide IPA
+
+on:
+  push:
+    branches:
+      - 'fix/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build unsigned arm64e IPA
+        run: CONFIG=Release ARCHS=arm64e ./build.sh
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyanide-unsigned-ipa-${{ github.run_number }}
+          path: build/Cyanide-*.ipa
+          if-no-files-found: error
+          retention-days: 7
