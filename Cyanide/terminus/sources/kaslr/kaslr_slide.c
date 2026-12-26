@@ -530,13 +530,37 @@ static void sq_fill(uint64_t *p, uint64_t x)
 static size_t squeeze(void)
 {
 	size_t avail = os_proc_available_memory();
+	printf("[*] squeeze entered: avail=%zuMB\n", avail >> 20);
 	if (!avail)
 		return 0;
 	sq_cap = (int)(avail / SQ_CHUNK) + 1;
+	uint64_t memsize = 0;
+	size_t memsize_len = sizeof memsize;
+	if (sysctlbyname("hw.memsize", &memsize, &memsize_len, NULL, 0) != 0)
+		memsize = 0;
+	size_t cap_bytes = memsize ? (size_t)(memsize / 3) : (2ull << 30);
+	if (cap_bytes > (3ull << 30))
+		cap_bytes = (3ull << 30);
+	if (cap_bytes < (256ull << 20))
+		cap_bytes = (256ull << 20);
+	size_t usable = avail > SQ_APP_MARGIN + SQ_CHUNK ? avail - SQ_APP_MARGIN : 0;
+	if (usable > cap_bytes)
+		usable = cap_bytes;
+	int safe_cap = (int)(usable / SQ_CHUNK);
+	if (safe_cap < sq_cap)
+		sq_cap = safe_cap;
+	if (sq_cap < 1) {
+		printf("[*] squeeze skipped: avail=%zuMB cap=%zuMB\n",
+		       avail >> 20, cap_bytes >> 20);
+		return 0;
+	}
 	if (!(sq = calloc((size_t)sq_cap, sizeof *sq)))
 		return 0;
 	uint64_t x = 0x243F6A8885A308D3ull ^ (uint64_t)getpid();
-	while (sq_n < sq_cap && os_proc_available_memory() > SQ_APP_MARGIN + SQ_CHUNK) {
+	printf("[*] squeeze cap=%zuMB chunks=%d\n", cap_bytes >> 20, sq_cap);
+	double t0 = now();
+	while (sq_n < sq_cap && os_proc_available_memory() > SQ_APP_MARGIN + SQ_CHUNK &&
+	       now() - t0 <= 4.0) {
 		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANON, -1, 0);
 		if (p == MAP_FAILED)
@@ -544,6 +568,9 @@ static size_t squeeze(void)
 		sq_fill(p, x ^ (uint64_t)sq_n << 32);
 		sq[sq_n++] = p;
 	}
+	if (now() - t0 > 4.0)
+		printf("[*] squeeze time bound reached: held=%zuMB\n",
+		       (size_t)sq_n * (SQ_CHUNK >> 20));
 	sustain_stop = 0;
 	sustain_live = !pthread_create(&sustain_tid, NULL, sustain_thread, NULL);
 	return (size_t)sq_n * (SQ_CHUNK >> 20);
